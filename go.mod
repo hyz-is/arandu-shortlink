@@ -3,8 +3,8 @@ module github.com/hyz-is/arandu-shortlink
 go 1.26.10
 
 require (
-	github.com/arandu-io/framework v0.72.0
-	github.com/arandu-io/hesape v0.113.4
+	github.com/arandu-io/framework v0.73.0
+	github.com/arandu-io/hesape v0.114.0
 	github.com/arandu-io/hesape/database/connectors/sqlite v0.11.0
 )
 
