@@ -1,190 +1,147 @@
-package skeleton
+package shortlink
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"time"
 
 	"github.com/arandu-io/framework/data"
 	"github.com/arandu-io/framework/security"
-	"github.com/arandu-io/framework/validation"
+	hdatabase "github.com/arandu-io/hesape/database"
 )
 
-// Pagination bounds for List. A request that asks for everything gets the
-// maximum, never everything: an unbounded query is how one page load takes a
-// production database down.
-const (
-	defaultLimit = 50
-	maxLimit     = 200
-)
-
-// sortableSkeleton is the ordering allowlist. A column name taken directly
-// from a request would turn ordering into an injection surface.
-var sortableSkeleton = map[string]string{
-	"":           "created_at",
-	"name":       "name",
-	"created_at": "created_at",
+// Service orchestrates the use cases. It is the only owner of the database
+// handle.
+type Service struct {
+	db   *data.DB
+	cfg  Config
+	host string
 }
 
-// SkeletonService orchestrates the use cases of this package: it validates the
-// request, asks the policy for a Grant, applies the rules the entity holds for
-// itself, and persists with that Grant.
-//
-// It receives its collaborators through the constructor. There is no container
-// and no resolution by reflection: what this service is made of is written at
-// the one place that builds it, and reading that place is how somebody learns
-// what the package touches.
-//
-// Everything a handler is allowed to do goes through here. The service is the
-// only owner of the database handle, so the request layer cannot reach a Model
-// before the policy has answered.
-type SkeletonService struct {
-	db     *data.DB
-	policy SkeletonPolicy
+func (s *Service) now() time.Time { return s.cfg.Now().UTC() }
+
+// URL is the complete address of a link, and empty for a nil or a retired one.
+func (s *Service) URL(l *Link) string {
+	if l == nil || l.RetiredAt != nil {
+		return ""
+	}
+	return s.cfg.Origin + "/" + l.Code
 }
 
-// NewSkeletonService wires the service over the application's database handle.
-func NewSkeletonService(db *data.DB) *SkeletonService {
-	return &SkeletonService{db: db}
-}
-
-// CreateRequest is the input contract.
+// Issue gives a target its short link, and answers the one it has when it has
+// one: a link never changes, because it may be printed.
 //
-// The fields are explicit and there is no mass assignment, so a request body
-// cannot write a column nobody meant to expose. There is no TenantID here and
-// there must never be one: the tenant comes from the Grant, which comes from
-// the session.
-type CreateRequest struct {
-	// Name is what the record will be called.
-	Name string
-}
-
-// Validate reports the errors per field.
-func (r CreateRequest) Validate() validation.Errors {
-	e := validation.Errors{}
-	validation.Required(e, "name", r.Name)
-	validation.MaxLen(e, "name", r.Name, 120)
-	return e
-}
-
-// Compile-time proof that the request honors the validation contract.
-var _ validation.Validatable = CreateRequest{}
-
-// Create is the whole path in one function: validate, authorize, then act with
-// the Grant the authorization produced.
-//
-// The candidate is authorized before it is stored, and the candidate is what
-// the policy sees -- so a rule about what may be created is a rule about the
-// record being created, and not about the person alone.
-func (s *SkeletonService) Create(ctx context.Context, actor security.Subject, in CreateRequest) (*Skeleton, error) {
-	if errs := in.Validate(); errs.Any() {
-		return nil, errs
-	}
-
-	proposed := Skeleton{Name: in.Name}
-
-	g, err := security.Authorize(ctx, s.policy, actor, SkeletonCreate, proposed)
-	if err != nil {
+// Call it outside a transaction: the code the database refuses, because another
+// call drew it at the same moment, is drawn again.
+func (s *Service) Issue(ctx context.Context, g security.Grant, t Target) (*Link, error) {
+	if err := g.Check(ActionIssue); err != nil {
 		return nil, err
 	}
-	if proposed.ID, err = data.NewID(); err != nil {
-		return nil, err
+	if !t.valid() {
+		return nil, fmt.Errorf("shortlink: %q %q cannot be a target", t.Type, t.ID)
 	}
-	// The row is built by the query so it is wired to its table, and its fields
-	// are assigned one by one: copying proposed over it would replace the
-	// embedded model with the unwired one of a struct literal.
-	candidate, err := Skeletons(s.db).New()
-	if err != nil {
-		return nil, err
-	}
-	candidate.ID = proposed.ID
-	candidate.TenantID = data.Tenant(g)
-	candidate.Name = proposed.Name
-	if _, err := candidate.Save(ctx, g); err != nil {
-		return nil, err
-	}
-	return candidate, nil
-}
-
-// Find returns one record, and asks the policy twice.
-//
-// The first call is on the empty candidate, because there is no way to read the
-// record without a Grant and no way to hold a Grant without a decision. What it
-// decides is whether this subject may view records of this kind at all.
-//
-// The second call is on the record that came back, and it is the one a rule
-// about the record itself depends on: the first call saw an empty value, so
-// anything the policy says about who owns the row, or about a row that is not
-// published yet, never ran. Without it a policy can be written that looks
-// correct, reads correctly, and is never consulted about the thing it protects.
-//
-// The read itself is already scoped by data.Tenant, so the second call is not
-// what keeps customers apart. It is what keeps the policy honest.
-func (s *SkeletonService) Find(ctx context.Context, actor security.Subject, id string) (*Skeleton, error) {
-	g, err := security.Authorize(ctx, s.policy, actor, SkeletonView, Skeleton{})
-	if err != nil {
-		return nil, err
-	}
-
-	record, err := Skeletons(s.db).WhereKey(id).First(ctx, g)
-	if err != nil {
-		return nil, err
-	}
-	if record == nil {
-		return nil, ErrNotFound
-	}
-
-	if _, err := security.Authorize(ctx, s.policy, actor, SkeletonView, *record); err != nil {
-		return nil, err
-	}
-	return record, nil
-}
-
-// List returns a page of records.
-//
-// It authorizes once, on the empty candidate, and the tenant filter in the
-// statement is what bounds the rows. A policy call per row would be one call
-// per record on a page and would still not narrow the query -- a listing that
-// has to read a customer's rows in order to decide it may not read them has
-// already read them.
-//
-// A rule that hides individual records from a listing belongs in the statement,
-// as a predicate, and the action here is what decides whether the listing may
-// run at all.
-func (s *SkeletonService) List(ctx context.Context, actor security.Subject, q data.Query) ([]*Skeleton, error) {
-	g, err := security.Authorize(ctx, s.policy, actor, SkeletonList, Skeleton{})
-	if err != nil {
-		return nil, err
-	}
-
-	column, ok := sortableSkeleton[q.Sort]
-	if !ok {
-		return nil, fmt.Errorf("skeleton: sort field not allowed: %q", q.Sort)
-	}
-
-	limit := q.Limit
-	switch {
-	case limit <= 0:
-		limit = defaultLimit
-	case limit > maxLimit:
-		limit = maxLimit
-	}
-
-	page := Skeletons(s.db)
-	if q.Cursor != "" {
-		anchor, err := Skeletons(s.db).WhereKey(q.Cursor).Value(ctx, g, column)
+	for i := range draws {
+		row, err := s.find(ctx, g, t)
 		if err != nil {
 			return nil, err
 		}
-		if anchor == nil {
-			return nil, nil
+		if row != nil {
+			if row.RetiredAt != nil {
+				return nil, ErrGone
+			}
+			return row, nil
 		}
-		page = page.Where(func(after *SkeletonQuery) {
-			after.Where(column, ">", anchor).
-				OrWhere(func(equal *SkeletonQuery) {
-					equal.Where(column, "=", anchor).Where("id", ">", q.Cursor)
-				})
-		})
+		if row, err = Links(s.db).New(); err != nil {
+			return nil, err
+		}
+		if row.ID, err = data.NewID(); err != nil {
+			return nil, err
+		}
+		if row.Code, err = newCode(CodeLen + i/drawsPerLen); err != nil {
+			return nil, err
+		}
+		now := s.now()
+		row.TenantID = data.Tenant(g)
+		row.TargetType, row.TargetID, row.CreatedAt, row.UpdatedAt = t.Type, t.ID, now, now
+		_, err = row.Save(ctx, g)
+		if errors.Is(err, hdatabase.ErrUniqueViolation) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		return row, nil
 	}
+	return nil, errors.New("shortlink: no free code was drawn")
+}
 
-	return page.OrderBy(column).OrderBy("id").Limit(limit).Get(ctx, g)
+// Find answers the link of a target, or ErrNotFound when it has none or the one
+// it had was retired.
+func (s *Service) Find(ctx context.Context, t Target) (*Link, error) {
+	//arandu:system-grant a short link is public; the tenant is Config.Tenant
+	g := security.SystemGrant(ActionOpen, s.cfg.Tenant)
+	row, err := s.find(ctx, g, t)
+	if err != nil {
+		return nil, err
+	}
+	if row == nil || row.RetiredAt != nil {
+		return nil, ErrNotFound
+	}
+	return row, nil
+}
+
+func (s *Service) find(ctx context.Context, g security.Grant, t Target) (*Link, error) {
+	return Links(s.db).Where("target_type", "=", t.Type).Where("target_id", "=", t.ID).First(ctx, g)
+}
+
+// Open answers the address a code leads to now, and counts the opening when
+// count is true. The error is ErrGone for a retired link and ErrNotFound for a
+// code nobody has or a target with nothing to show.
+func (s *Service) Open(ctx context.Context, code string, count bool) (string, error) {
+	//arandu:system-grant a short link is opened by anybody; the tenant is Config.Tenant and Config.Locate says what may be shown
+	g := security.SystemGrant(ActionOpen, s.cfg.Tenant)
+	if code = clean(code); code == "" {
+		return "", ErrNotFound
+	}
+	row, err := Links(s.db).Where("code", "=", code).First(ctx, g)
+	switch {
+	case err != nil:
+		return "", err
+	case row == nil:
+		return "", ErrNotFound
+	case row.RetiredAt != nil:
+		return "", ErrGone
+	}
+	address, err := s.cfg.Locate(ctx, row.Target())
+	if err != nil {
+		return "", err
+	}
+	if !complete(address) {
+		return "", fmt.Errorf("shortlink: Config.Locate answered %q, which is not a complete address", address)
+	}
+	if count {
+		// The number is a convenience, and the person is waiting for the page.
+		if _, err := Links(s.db).WhereKey(row.ID).Increment(ctx, g, "opens", 1, map[string]any{"last_opened_at": s.now()}); err != nil {
+			s.cfg.Logger.WarnContext(ctx, "shortlink: an opening was not counted", "link", row.ID, "error", err)
+		}
+	}
+	return address, nil
+}
+
+// Retire ends the link of a target that is being erased. Its code is given to
+// nobody else, so an old printed link never opens a stranger's page. A target
+// with no link is left as it is.
+func (s *Service) Retire(ctx context.Context, g security.Grant, t Target) error {
+	if err := g.Check(ActionRetire); err != nil {
+		return err
+	}
+	row, err := s.find(ctx, g, t)
+	if err != nil || row == nil || row.RetiredAt != nil {
+		return err
+	}
+	now := s.now()
+	row.RetiredAt, row.UpdatedAt = &now, now
+	_, err = row.Save(ctx, g)
+	return err
 }

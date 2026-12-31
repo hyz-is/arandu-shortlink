@@ -5,17 +5,17 @@
 # calls and then holds an HTTP client is rejected, which is what makes the
 # four lines below worth reading before installing anything.
 
-name = ":author_username/:module_slug"
-framework = ">= 0.71"
+name = "hyz-is/shortlink"
+framework = ">= 0.72"
 profiles = ["conventional", "performance"]
 
 [permissions]
-# It answers requests and reads its own rows. Nothing leaves the process.
+# It answers requests and makes none.
 network = false
 # It keeps no state outside the database.
 filesystem = false
 # It runs no other program.
 exec = false
-# module.go owns the skeletons table, so whoever installs this has to run
-# `aru migrate`. Declaring it is how they find that out before deploying.
+# migrations.go owns one table, so whoever installs this has to run
+# `aru migrate`.
 migrations = true

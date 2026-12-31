@@ -31,11 +31,6 @@ import (
 //  3. the Model remains tenant-scoped and CRUD does not grow a second data path;
 //  4. what arandu.mod.toml declares is what the code does.
 //
-// The fifth is held where the routes exist rather than here, because a prefix
-// arrives through configuration and syntax cannot follow it:
-// TestNoRouteLandsInTheFrameworkNamespace, in tests/Feature/routes_test.go,
-// registers the module and reads the table back.
-//
 // What these tests do not reach is worth as much as what they do. They read
 // syntax: a call hidden behind an interface, a wrapper around the named Model
 // entry point, and anything reached by reflection are all invisible to them. A
@@ -139,64 +134,55 @@ func firstCallTo(body *ast.BlockStmt, name string) token.Pos {
 	return found
 }
 
-// TestEveryServiceMethodAuthorizesBeforeTheModel holds the mandatory path on
-// every exported use case rather than on the three that exist today.
-//
-// A nil-database denial test proves the closed path. This syntax audit is its
-// twin for an allowed path: Model construction is visible in the method body,
-// and moving it above Authorize fails even when no terminal is executed.
-func TestEveryServiceMethodAuthorizesBeforeTheModel(t *testing.T) {
-	t.Parallel()
+// decides names what each use case decides with. None of them is a signed-in
+// person's: the application hands the Grant of the act it allowed, which is
+// checked, and a visitor's opening runs under a Grant of its own action.
+var decides = map[string]string{"Issue": "Check", "Retire": "Check", "Find": "SystemGrant", "Open": "SystemGrant"}
 
+// decidesNothing are the exported methods that reach no row by themselves.
+var decidesNothing = map[string]bool{"URL": true, "Middleware": true, "Handler": true}
+
+// TestEveryServiceMethodAuthorizesBeforeTheModel holds the order of every
+// exported use case: something decides, and only then a query is built.
+func TestEveryServiceMethodAuthorizesBeforeTheModel(t *testing.T) {
 	audited := 0
 	for _, source := range auditedFiles(t) {
 		for _, declaration := range source.file.Decls {
 			function, ok := declaration.(*ast.FuncDecl)
-			if !ok || function.Body == nil || receiverType(function) != "SkeletonService" ||
-				!function.Name.IsExported() {
+			if !ok || function.Body == nil || receiverType(function) != "Service" || !function.Name.IsExported() {
+				continue
+			}
+			if decidesNothing[function.Name.Name] {
+				if firstModelReach(function.Body) != token.NoPos {
+					t.Errorf("%s: %s reaches a Model and nothing decided", source.path, function.Name.Name)
+				}
 				continue
 			}
 			audited++
-
-			decided := firstCallTo(function.Body, "Authorize")
-			reach := firstModelReach(function.Body)
+			by := decides[function.Name.Name]
+			if by == "" {
+				by = "Authorize"
+			}
+			decided, reach := firstCallTo(function.Body, by), firstModelReach(function.Body)
 			if decided == token.NoPos {
-				t.Errorf("%s: %s never calls security.Authorize, so no Policy decided whether the Model may run",
-					source.path, function.Name.Name)
-			}
-			if reach == token.NoPos {
-				t.Errorf("%s: %s never reaches the generated query, so this audit found no data boundary to order",
-					source.path, function.Name.Name)
-			}
-			if decided != token.NoPos && reach != token.NoPos && decided > reach {
-				t.Errorf("%s: %s reaches the Model before security.Authorize",
-					source.path, function.Name.Name)
+				t.Errorf("%s: %s never calls %s, so nothing decided whether it may run", source.path, function.Name.Name, by)
+			} else if reach != token.NoPos && decided > reach {
+				t.Errorf("%s: %s reaches a Model before %s", source.path, function.Name.Name, by)
 			}
 		}
 	}
-	if audited == 0 {
-		t.Fatal("no exported SkeletonService method was found, so this test proved nothing")
+	if audited != len(decides) {
+		t.Fatalf("%d Service methods were found, so this test proved nothing", audited)
 	}
 }
 
-// firstModelReach is where a Service first constructs the generated query or
-// calls a promoted write terminal. Skeletons itself counts: moving only its
-// construction before Authorize is the mutation this audit exists to reject.
+// firstModelReach is where a body first builds a generated query or calls a
+// terminal that writes.
 func firstModelReach(body *ast.BlockStmt) token.Pos {
-	terminals := map[string]bool{
-		"Save": true, "Delete": true, "Restore": true, "Touch": true,
-	}
+	reaches := map[string]bool{"Links": true, "find": true, "Save": true, "Delete": true}
 	found := token.NoPos
 	ast.Inspect(body, func(node ast.Node) bool {
-		call, ok := node.(*ast.CallExpr)
-		if !ok {
-			return true
-		}
-		name := calledName(call)
-		if name != "Skeletons" && !terminals[name] {
-			return true
-		}
-		if found == token.NoPos || call.Pos() < found {
+		if call, ok := node.(*ast.CallExpr); ok && reaches[calledName(call)] && (found == token.NoPos || call.Pos() < found) {
 			found = call.Pos()
 		}
 		return true
@@ -258,7 +244,7 @@ func TestTheServiceWritesTenantOnlyFromTheGrant(t *testing.T) {
 	for _, source := range auditedFiles(t) {
 		for _, declaration := range source.file.Decls {
 			function, ok := declaration.(*ast.FuncDecl)
-			if !ok || function.Body == nil || receiverType(function) != "SkeletonService" {
+			if !ok || function.Body == nil || receiverType(function) != "Service" {
 				continue
 			}
 			ast.Inspect(function.Body, func(node ast.Node) bool {

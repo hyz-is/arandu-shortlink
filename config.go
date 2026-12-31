@@ -1,98 +1,72 @@
-package skeleton
+package shortlink
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/arandu-io/framework/security"
 )
 
-// The defaults for the optional settings. They are constants rather than
-// literals inside Config.withDefaults, so the value a reader finds here is the
-// value the package uses.
-const (
-	// DefaultPrefix is where the routes are mounted when Config leaves Prefix
-	// empty.
-	DefaultPrefix = "/skeleton"
-	// DefaultPageSize is how many records one page answers with when Config
-	// leaves PageSize at zero.
-	DefaultPageSize = 25
-	// MaxPageSize is the ceiling PageSize is refused above. A page nobody
-	// bounded is a page that reads the whole table on the day the table is
-	// large.
-	MaxPageSize = 200
-)
-
-// Config is what the application passes when it wires this package.
-//
-// A typed struct rather than a map: a misspelled key in a map is a setting that
-// silently keeps its default, and the failure shows up as behaviour nobody
-// asked for rather than as an error. Here a field that does not exist does not
-// compile.
-//
-// It names no tenant, and that is deliberate. Every route sits behind
-// RequireAuth, so the tenant of every statement is the one the Grant carries,
-// from the session of whoever is asking; a tenant written here would be a
-// second place for one to come from. The zero value is a valid configuration.
+// Config is what the application passes in.
 type Config struct {
-	// Prefix is the path the routes are mounted under. Empty means
-	// DefaultPrefix.
-	Prefix string
+	// Tenant is the tenant the links belong to, from the application's
+	// configuration. Codes are unique within it, so an application with one
+	// short domain uses one tenant for every link, whoever owns the target.
+	Tenant string
+	// Origin is the short domain: "https://g24h.link", with no path.
+	Origin string
+	// Home is the complete address the bare domain opens.
+	Home string
+	// Locate answers the complete address of a target now, or ErrNotFound when
+	// there is nothing to show. It decides what the public may see: a link is
+	// opened by anybody.
+	Locate func(ctx context.Context, t Target) (string, error)
 
-	// PageSize is how many records one page answers with. Zero means
-	// DefaultPageSize, and anything above MaxPageSize is refused rather than
-	// clamped: a number somebody wrote and did not get is worse than a number
-	// somebody wrote and was told about.
-	PageSize int
+	// Counts says whether an opening counts. A nil one counts every GET. It is
+	// where an application leaves robots out.
+	Counts func(r *http.Request) bool
+	// NotFound answers a link that opens nothing, with the status it is: 404, or
+	// 410 for a retired link. It writes the whole answer, which may be a
+	// redirect to a page of the application that says so. A nil one is a line of
+	// text.
+	NotFound func(w http.ResponseWriter, r *http.Request, status int)
+	Logger   *slog.Logger
+	// Now is the clock.
+	Now func() time.Time
 }
 
-// Validate reports what the configuration cannot be used with.
-//
-// It is called by New, so an application with a setting that cannot work fails
-// where it is wired rather than on the first request that needed it.
-func (c Config) Validate() error {
-	if c.Prefix != "" && c.Prefix[0] != '/' {
-		return fmt.Errorf("skeleton: Config.Prefix is %q and has to start with /", c.Prefix)
+func (c Config) withDefaults() (Config, string, error) {
+	c.Origin = strings.TrimRight(strings.TrimSpace(c.Origin), "/")
+	origin, err := url.Parse(c.Origin)
+	if err != nil || (origin.Scheme != "https" && origin.Scheme != "http") || origin.Host == "" || origin.Path != "" || origin.RawQuery != "" || origin.User != nil {
+		return c, "", fmt.Errorf("shortlink: Config.Origin is %q, which is not the address of a domain", c.Origin)
 	}
-	if c.Prefix != "" {
-		if err := validateRoutePrefix(c.Prefix); err != nil {
-			return err
-		}
+	switch {
+	case !security.ValidTenant(c.Tenant):
+		return c, "", fmt.Errorf("shortlink: Config.Tenant is %q, which cannot be a tenant", c.Tenant)
+	case !complete(c.Home):
+		return c, "", fmt.Errorf("shortlink: Config.Home is %q, which is not a complete address", c.Home)
+	case c.Locate == nil:
+		return c, "", errors.New("shortlink: Config.Locate is required: it answers where a target is")
 	}
-	if c.PageSize < 0 || c.PageSize > MaxPageSize {
-		return fmt.Errorf("skeleton: Config.PageSize is %d, and has to be between 0 and %d, where 0 means %d", c.PageSize, MaxPageSize, DefaultPageSize)
+	if c.Logger == nil {
+		c.Logger = slog.Default()
 	}
-	return nil
+	if c.Now == nil {
+		c.Now = time.Now
+	}
+	return c, strings.ToLower(origin.Hostname()), nil
 }
 
-// validateRoutePrefix asks the standard library to parse the exact patterns
-// the module will register. Its parser is not exported and reports invalid
-// patterns by panic, so the throwaway mux turns that boot-time panic into the
-// configuration error New promises.
-func validateRoutePrefix(prefix string) (err error) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			err = fmt.Errorf("skeleton: Config.Prefix %q cannot be registered as a route path", prefix)
-		}
-	}()
-
-	handler := http.NotFoundHandler()
-	mux := http.NewServeMux()
-	mux.Handle(http.MethodGet+" "+prefix, handler)
-	mux.Handle(http.MethodGet+" "+prefix+"/{id}", handler)
-	mux.Handle(http.MethodPost+" "+prefix, handler)
-	return nil
-}
-
-// withDefaults returns the configuration with the optional fields filled in.
-//
-// It runs after Validate and never before: filling a default in first would
-// hide the value somebody actually wrote from the check that would have refused
-// it.
-func (c Config) withDefaults() Config {
-	if c.Prefix == "" {
-		c.Prefix = DefaultPrefix
-	}
-	if c.PageSize == 0 {
-		c.PageSize = DefaultPageSize
-	}
-	return c
+// complete reports whether an address is absolute and of the web, the only kind
+// a link leads to.
+func complete(address string) bool {
+	u, err := url.Parse(address)
+	return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != ""
 }
